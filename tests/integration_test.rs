@@ -156,8 +156,10 @@ fn test_imu_publishing() {
     let timestamp_mismatches_clone = timestamp_mismatches.clone();
     let field_errors = Arc::new(AtomicU64::new(0));
     let field_errors_clone = field_errors.clone();
-    let repeats = Arc::new(AtomicU64::new(0));
-    let repeats_clone = repeats.clone();
+    let accel_repeats = Arc::new(AtomicU64::new(0));
+    let accel_repeats_clone = accel_repeats.clone();
+    let gyro_repeats = Arc::new(AtomicU64::new(0));
+    let gyro_repeats_clone = gyro_repeats.clone();
     let previous = Mutex::new(None);
 
     let subscriber = session
@@ -224,8 +226,11 @@ fn test_imu_publishing() {
 
                     let readings = (imu.linear_acceleration(), imu.angular_velocity());
                     if let Some((accel, gyro)) = previous.lock().unwrap().replace(readings) {
-                        if accel == readings.0 || gyro == readings.1 {
-                            repeats_clone.fetch_add(1, Ordering::SeqCst);
+                        if accel == readings.0 {
+                            accel_repeats_clone.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if gyro == readings.1 {
+                            gyro_repeats_clone.fetch_add(1, Ordering::SeqCst);
                         }
                     }
 
@@ -271,12 +276,15 @@ fn test_imu_publishing() {
 
     println!("Received {} messages in {:?}", count, COLLECTION_DURATION);
     println!("Message rate: {:.1} Hz", rate);
-    let repeats = repeats.load(Ordering::SeqCst);
-    println!(
-        "Messages repeating the previous accelerometer or gyroscope values: {} ({:.1}%)",
-        repeats,
-        100.0 * repeats as f64 / count.max(1) as f64
-    );
+    for (name, repeats) in [
+        ("accelerometer", accel_repeats.load(Ordering::SeqCst)),
+        ("gyroscope", gyro_repeats.load(Ordering::SeqCst)),
+    ] {
+        println!(
+            "Messages repeating the previous {name} values: {repeats} ({:.1}%)",
+            100.0 * repeats as f64 / count.max(1) as f64
+        );
+    }
 
     // Clean up
     drop(tf_subscriber);
