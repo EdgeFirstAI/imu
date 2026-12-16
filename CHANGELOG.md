@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `imu` messages report an all-zero covariance (estimated, covariance unknown) for orientation, angular velocity and linear acceleration instead of a leading -1, which marks a field as not estimated.
+
 ## [3.4.0] - 2026-09-25
 
 Implements the IMU section of the middleware timestamp contract (EDGEAI-1943, EDGEAI-1937). No configuration-key changes from 3.3.1.

@@ -504,6 +504,6 @@ mod tests {
         assert_eq!(decoded.orientation().w, 1.0);
         assert_eq!(decoded.angular_velocity().x, 0.1);
         assert_eq!(decoded.linear_acceleration().z, 3.0);
-        assert_eq!(decoded.orientation_covariance()[0], -1.0);
+        assert_eq!(decoded.orientation_covariance(), [0.0; 9]);
     }
 }

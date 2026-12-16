@@ -45,9 +45,9 @@ use std::{
 use tracing::debug;
 use zenoh::time::{Timestamp, TimestampId, NTP64};
 
-/// Covariance reported for every field. A leading -1 is the ROS convention
-/// for "this quantity is not estimated".
-pub const UNKNOWN_COVARIANCE: [f64; 9] = [-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+/// Covariance reported for every field: all zeros, the ROS convention for an
+/// estimated quantity whose covariance is unknown.
+pub const UNKNOWN_COVARIANCE: [f64; 9] = [0.0; 9];
 
 /// Frame ID carried by every published message.
 pub const FRAME_ID: &str = "";
