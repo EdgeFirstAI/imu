@@ -7,9 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `FRAME_ID`, `BASE_FRAME_ID`, `TF_VEC` and `TF_QUAT` configuration keys, with matching `--frame-id`, `--base-frame-id`, `--tf-vec` and `--tf-quat` options and `imu.default` entries.
+- A static transform from `base_link` to `imu_link`, identity by default, published once a second as `geometry_msgs/msg/TransformStamped` on `tf_static`.
+
+### Changed
+
+- Accelerometer and gyroscope reports run every 5 ms, as the rotation vector does, and a message is published only once all three have delivered a new report. Accelerometer and gyroscope values are no longer repeated across messages.
+
 ### Fixed
 
-- `imu` messages report an all-zero covariance (estimated, covariance unknown) for orientation, angular velocity and linear acceleration instead of a leading -1, which marks a field as not estimated.
+- `imu` messages carry `header.frame_id` `imu_link` by default instead of an empty frame ID.
+- `imu` messages report diagonal covariances from the BNO08X datasheet instead of a leading -1, which marks a field as not estimated. Yaw variance follows the sensor's heading accuracy estimate, no smaller than the datasheet's static rotation error.
 
 ## [3.4.0] - 2026-09-25
 

@@ -13,6 +13,7 @@ The IMU service operates as a standalone binary with the following responsibilit
 - Initialize and configure BNO08x sensor via SPI
 - Read sensor data at configured rates
 - Publish IMU messages to Zenoh topics
+- Publish the static transform from the base frame to the IMU frame on `tf_static`
 - Handle graceful shutdown on SIGTERM
 
 ### Key Components
@@ -22,20 +23,26 @@ The IMU service operates as a standalone binary with the following responsibilit
    - SPI communication
    - Sensor initialization and configuration
    - Rotation vector and sensor data reading
+   - `ReportGate`: opens once the rotation vector, accelerometer and gyroscope have each delivered a new report
 
 2. **Publish Pipeline** (`publisher.rs`)
    - `ImuSample`: one fixed-size, `Copy` reading handed between threads
    - `SampleQueue`: lock-free bounded queue, oldest sample discarded when full
    - `BufferPool`: pre-encoded CDR messages recycled across publications
-   - `write_sample()`: patches the four varying fields of an encoded message in place
+   - `write_sample()`: patches the five varying fields of an encoded message in place
+   - `orientation_covariance()`: orientation covariance from the sensor's heading accuracy estimate
 
-3. **Data Processing**
+3. **Static Transform** (`tf.rs`)
+   - `StaticTransform`: validated transform from `BASE_FRAME_ID` to `FRAME_ID`
+   - Encoded as `geometry_msgs/msg/TransformStamped` and published on `tf_static` once a second
+
+4. **Data Processing**
    - Quaternion orientation from rotation vector reports
    - Angular velocity from gyroscope reports
    - Linear acceleration from accelerometer reports
    - Sensor fusion algorithms (performed by BNO08x hardware)
 
-4. **Output Generation**
+5. **Output Generation**
    - CDR-serialized IMU messages via `edgefirst-schemas`
    - Zenoh topic publishing
    - Configurable topic names
@@ -63,13 +70,19 @@ Configuration via command-line arguments and environment variables:
 
 | Option | Environment | Default | Description |
 |--------|-------------|---------|-------------|
-| `--device` | `IMU_DEVICE` | `/dev/spidev1.0` | SPI device path |
-| `--interrupt` | `IMU_INTERRUPT` | `IMU_INT` | GPIO interrupt pin |
-| `--reset` | `IMU_RESET` | `IMU_RST` | GPIO reset pin |
-| `--topic` | `IMU_TOPIC` | `imu` | Zenoh topic for IMU data |
-| `--timeout` | `IMU_TIMEOUT` | `165` | Message timeout (ms) |
+| `--device` | - | `/dev/spidev1.0` | SPI device path |
+| `--interrupt` | - | `IMU_INT` | GPIO interrupt pin |
+| `--reset` | - | `IMU_RST` | GPIO reset pin |
+| `--topic` | - | `imu` | Zenoh topic for IMU data |
+| `--timeout` | `TIMEOUT` | `165` | Message timeout (ms) |
+| `--frame-id` | `FRAME_ID` | `imu_link` | IMU message frame; child frame of the static transform |
+| `--base-frame-id` | `BASE_FRAME_ID` | `base_link` | Parent frame of the static transform |
+| `--tf-vec` | `TF_VEC` | `0 0 0` | Translation x y z (m), base frame to IMU frame |
+| `--tf-quat` | `TF_QUAT` | `0 0 0 1` | Rotation x y z w, base frame to IMU frame |
 | `--configure` | - | `false` | Configure FRS and exit |
-| `--tracy` | - | `false` | Enable Tracy profiling |
+| `--tracy` | `TRACY` | `false` | Enable Tracy profiling |
+
+An empty frame ID, equal base and IMU frames, a non-finite translation, or a zero or non-finite quaternion stop the service at startup. The quaternion is normalized.
 
 ## Communication
 
@@ -98,6 +111,27 @@ pub struct IMU {
 }
 ```
 
+### Frames and Transforms
+
+Every IMU message carries `header.frame_id` = `FRAME_ID` (`imu_link` by default). A `geometry_msgs/msg/TransformStamped` from `BASE_FRAME_ID` (`base_link`) to `FRAME_ID` is published on `tf_static` once a second and re-stamped each time, as the other EdgeFirst sensor services do. The default transform is identity, so `imu_link` coincides with `base_link` until `TF_VEC` and `TF_QUAT` describe the real mounting.
+
+Orientation is the BNO08x rotation vector, which fuses the accelerometer, gyroscope and magnetometer. It is expressed relative to an East-North-Up world frame (REP-103) with yaw referenced to magnetic north, so a consumer combining it with GNSS headings needs the local magnetic declination. Linear acceleration is the accelerometer report and includes gravity, as `sensor_msgs/msg/Imu` expects. Angular velocity is the calibrated gyroscope in rad/s.
+
+`--configure` writes a sensor orientation record to the BNO08x flash, and the sensor then applies that rotation to every output. The IMU frame is the frame after that rotation, so `TF_QUAT` describes only the remaining mounting rotation and must not repeat it.
+
+### Covariance
+
+Covariances are diagonal and no field uses the `-1` "not estimated" marker. The standard deviations come from the BNO08X datasheet (1000-3927 v1.17, Figure 6-14), each figure taken as one standard deviation:
+
+| Field | Datasheet figure | Standard deviation |
+|-------|------------------|--------------------|
+| Orientation roll, pitch | Game rotation vector dynamic non-heading error | 2.5° |
+| Orientation yaw | Heading accuracy estimate reported with each rotation vector sample, raised to at least the rotation vector static rotation error | ≥ 2.0° |
+| Angular velocity | Gyroscope dynamic accuracy | 3.1 °/s |
+| Linear acceleration | Accelerometer dynamic accuracy | 0.3 m/s² |
+
+The datasheet gives no separate roll and pitch figure for the rotation vector; the game rotation vector's non-heading error is used because both derive roll and pitch from the same accelerometer and gyroscope fusion. The yaw variance tracks the magnetometer calibration: while it is uncalibrated the sensor reports a large heading accuracy, and consumers such as `robot_localization` weight yaw accordingly.
+
 ### Data Flow
 
 Sampling and publishing run on separate threads so that Zenoh latency never
@@ -114,6 +148,8 @@ BNO08x → SPI → Driver → ImuSample ──▶ SampleQueue ──▶ patch CD
                           no alloc)     drop oldest)   place         topic
 ```
 
+The rotation vector, accelerometer and gyroscope are each requested every 5 ms. A sample is queued only once all three have delivered a new report since the previous sample, so no value is published twice and the message rate follows the slowest of the three.
+
 The sensor callback only copies values into the queue. The publish thread
 parks while the queue is empty and is unparked on each push, so it costs no
 CPU between samples and adds no latency to the ones that arrive.
@@ -128,8 +164,9 @@ therefore keeps a few `Bytes` messages and reclaims one with
 Each publication:
 
 1. Takes a recycled buffer already holding a valid encoded message.
-2. Overwrites only the stamp, orientation, angular velocity and linear
-   acceleration. The frame ID and the three covariance arrays never change.
+2. Overwrites only the stamp, orientation, orientation covariance, angular
+   velocity and linear acceleration. The frame ID and the angular velocity and
+   linear acceleration covariances never change.
 3. Freezes it to `Bytes`, which Zenoh accepts with no copy and no allocation.
 4. Returns it to the pool once the publication has been handed over.
 
@@ -167,7 +204,7 @@ Enable with `--tracy` flag and connect with Tracy profiler.
 
 - 9-axis sensor fusion (accelerometer, gyroscope, magnetometer)
 - On-chip sensor fusion and calibration (BNO08x handles fusion)
-- Rotation vector at ~30 Hz (33ms update rate)
+- Rotation vector, accelerometer and gyroscope at 200 Hz (5 ms update rate)
 - Low power consumption
 
 ### Timing
@@ -177,7 +214,7 @@ Enable with `--tracy` flag and connect with Tracy profiler.
 | Sensor read | < 1 ms |
 | CDR serialization | < 100 µs |
 | Zenoh publish | < 500 µs |
-| Total loop | ~33 ms (30 Hz) |
+| Total loop | ~5 ms (200 Hz) |
 
 ## Error Handling
 

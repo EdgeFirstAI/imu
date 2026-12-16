@@ -6,16 +6,17 @@
 //! These tests require real hardware (BNO08x IMU) and are marked with `#[ignore]`.
 //! They are run on the `raivin` hardware runner in CI.
 //!
-//! The test launches the edgefirst-imu service, subscribes to the IMU topic,
-//! verifies messages are received and decodable, then sends SIGTERM for graceful shutdown.
+//! The test launches the edgefirst-imu service, subscribes to the IMU and
+//! tf_static topics, verifies messages are received and decodable, then sends
+//! SIGTERM for graceful shutdown.
 
-use edgefirst_schemas::sensor_msgs::Imu;
+use edgefirst_schemas::{geometry_msgs::TransformStamped, sensor_msgs::Imu};
 use std::{
     env,
     process::{Child, Command},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -23,8 +24,13 @@ use std::{
 use zenoh::Wait;
 
 /// Expected minimum message rate (Hz) from the IMU.
-/// BNO08x rotation vector typically reports at ~100Hz.
 const MIN_EXPECTED_RATE_HZ: f64 = 50.0;
+
+/// Frame ID of IMU messages and child frame of the static transform.
+const FRAME_ID: &str = "imu_link";
+
+/// Parent frame of the static transform.
+const BASE_FRAME_ID: &str = "base_link";
 
 /// Largest difference allowed between the Zenoh sample timestamp and the CDR
 /// `header.stamp`. Both denote the same instant, but NTP64 stores fractions
@@ -34,16 +40,22 @@ const TIMESTAMP_TOLERANCE: Duration = Duration::from_nanos(1);
 /// Duration to collect IMU messages before analyzing.
 const COLLECTION_DURATION: Duration = Duration::from_secs(5);
 
-/// Wire key the IMU service publishes to (`{hostname}/imu`).
+/// Wire key the IMU service publishes `topic` to (`{hostname}/{topic}`).
 /// The subscriber session has no namespace, so it must use the prefixed key.
-fn imu_wire_topic() -> String {
+fn wire_topic(topic: &str) -> String {
     let raw = gethostname::gethostname().to_string_lossy().into_owned();
     let host = if raw.is_empty() || raw.contains('/') {
         "localhost".to_owned()
     } else {
         raw
     };
-    format!("{host}/imu")
+    format!("{host}/{topic}")
+}
+
+/// Whether `covariance` has a positive diagonal and no -1 "not estimated"
+/// marker.
+fn covariance_is_estimated(covariance: [f64; 9]) -> bool {
+    covariance[0] != -1.0 && [0, 4, 8].iter().all(|&i| covariance[i] > 0.0)
 }
 
 /// Find the edgefirst-imu binary.
@@ -142,9 +154,11 @@ fn test_imu_publishing() {
     let message_count_clone = message_count.clone();
     let timestamp_mismatches = Arc::new(AtomicU64::new(0));
     let timestamp_mismatches_clone = timestamp_mismatches.clone();
+    let field_errors = Arc::new(AtomicU64::new(0));
+    let field_errors_clone = field_errors.clone();
 
     let subscriber = session
-        .declare_subscriber(imu_wire_topic())
+        .declare_subscriber(wire_topic("imu"))
         .callback(move |sample| {
             // Try to decode the message
             match Imu::from_cdr(sample.payload().to_bytes().to_vec()) {
@@ -190,6 +204,21 @@ fn test_imu_publishing() {
                         }
                     }
 
+                    if imu.frame_id() != FRAME_ID {
+                        eprintln!("IMU frame_id {:?}, expected {FRAME_ID:?}", imu.frame_id());
+                        field_errors_clone.fetch_add(1, Ordering::SeqCst);
+                    }
+                    for (name, covariance) in [
+                        ("orientation", imu.orientation_covariance()),
+                        ("angular velocity", imu.angular_velocity_covariance()),
+                        ("linear acceleration", imu.linear_acceleration_covariance()),
+                    ] {
+                        if !covariance_is_estimated(covariance) {
+                            eprintln!("IMU {name} covariance {covariance:?} is not estimated");
+                            field_errors_clone.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+
                     if (mag - 1.0).abs() < 0.1 {
                         message_count_clone.fetch_add(1, Ordering::SeqCst);
                     } else {
@@ -204,6 +233,22 @@ fn test_imu_publishing() {
         .wait()
         .expect("Failed to create subscriber");
 
+    let transform = Arc::new(Mutex::new(None));
+    let transform_clone = transform.clone();
+    let tf_subscriber = session
+        .declare_subscriber(wire_topic("tf_static"))
+        .callback(move |sample| {
+            if let Ok(tf) = TransformStamped::from_cdr(sample.payload().to_bytes().to_vec()) {
+                *transform_clone.lock().unwrap() = Some((
+                    tf.frame_id().to_owned(),
+                    tf.child_frame_id().to_owned(),
+                    tf.transform(),
+                ));
+            }
+        })
+        .wait()
+        .expect("Failed to create tf_static subscriber");
+
     println!("Collecting IMU messages for {:?}...", COLLECTION_DURATION);
     thread::sleep(COLLECTION_DURATION);
 
@@ -215,6 +260,7 @@ fn test_imu_publishing() {
     println!("Message rate: {:.1} Hz", rate);
 
     // Clean up
+    drop(tf_subscriber);
     drop(subscriber);
     drop(session);
     stop_imu_service(imu_process);
@@ -225,6 +271,23 @@ fn test_imu_publishing() {
     assert_eq!(
         mismatches, 0,
         "{mismatches} sample(s) had a Zenoh timestamp not equal to header.stamp"
+    );
+    let field_errors = field_errors.load(Ordering::SeqCst);
+    assert_eq!(
+        field_errors, 0,
+        "{field_errors} frame ID or covariance error(s) in IMU messages"
+    );
+    let (parent, child, tf) = transform
+        .lock()
+        .unwrap()
+        .take()
+        .expect("No tf_static message received");
+    assert_eq!(parent, BASE_FRAME_ID);
+    assert_eq!(child, FRAME_ID);
+    assert_eq!(
+        [tf.rotation.x, tf.rotation.y, tf.rotation.z, tf.rotation.w],
+        [0.0, 0.0, 0.0, 1.0],
+        "default IMU transform should be identity"
     );
     assert!(
         rate >= MIN_EXPECTED_RATE_HZ,

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Provides IMU driver initializations.
-use std::time::Duration;
+use std::{cell::Cell, time::Duration};
 
 use bno08x_rs::{
     interface::{
@@ -19,9 +19,45 @@ pub struct Driver<'a> {
     pub imu_driver: BNO08x<'a, SpiInterface<SpiDevice, GpiodIn, GpiodOut>>,
 }
 
-pub const ROTATION_VECTOR_UPDATE: Duration = Duration::from_millis(5);
-pub const ACCELEROMETER_UPDATE: Duration = Duration::from_millis(20);
-pub const GYROSCOPE_UPDATE: Duration = Duration::from_millis(20);
+/// Interval requested for every report in [`SAMPLE_REPORTS`].
+pub const REPORT_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Reports whose values make up one published sample.
+pub const SAMPLE_REPORTS: [u8; 3] = [
+    SENSOR_REPORTID_ROTATION_VECTOR,
+    SENSOR_REPORTID_ACCELEROMETER,
+    SENSOR_REPORTID_GYROSCOPE,
+];
+
+/// Tracks which of the [`SAMPLE_REPORTS`] have delivered a new report since
+/// the last complete sample.
+#[derive(Debug, Default)]
+pub struct ReportGate {
+    fresh: Cell<u8>,
+}
+
+impl ReportGate {
+    const COMPLETE: u8 = (1 << SAMPLE_REPORTS.len()) - 1;
+
+    /// Record that `report_id` delivered a new report.
+    ///
+    /// Returns true once every report in [`SAMPLE_REPORTS`] has been updated
+    /// since the last call that returned true. Reports outside
+    /// [`SAMPLE_REPORTS`] are ignored.
+    pub fn update(&self, report_id: u8) -> bool {
+        let Some(index) = SAMPLE_REPORTS.iter().position(|&r| r == report_id) else {
+            return false;
+        };
+        let fresh = self.fresh.get() | (1 << index);
+        if fresh == Self::COMPLETE {
+            self.fresh.set(0);
+            true
+        } else {
+            self.fresh.set(fresh);
+            false
+        }
+    }
+}
 
 impl Driver<'_> {
     /// Creates a Driver struct object initializing the driver wrapper
@@ -37,24 +73,10 @@ impl Driver<'_> {
 
     /// Settings to set for the driver that was initialized.
     pub fn enable_reports(&mut self) -> Result<(), String> {
-        let reports = [
-            (
-                SENSOR_REPORTID_ROTATION_VECTOR,
-                ROTATION_VECTOR_UPDATE.as_millis() as u16,
-            ),
-            (
-                SENSOR_REPORTID_ACCELEROMETER,
-                ACCELEROMETER_UPDATE.as_millis() as u16,
-            ),
-            (
-                SENSOR_REPORTID_GYROSCOPE,
-                GYROSCOPE_UPDATE.as_millis() as u16,
-            ),
-        ];
-
+        let t = REPORT_INTERVAL.as_millis() as u16;
         let max_tries = 5;
 
-        for (r, t) in reports {
+        for r in SAMPLE_REPORTS {
             let mut i = 0;
             while i < max_tries && !self.imu_driver.is_report_enabled(r) {
                 let _ = self.imu_driver.enable_report(r, t);
@@ -106,5 +128,53 @@ impl Driver<'_> {
             "Did not update sensor orientation FRS records after {} tries. The last error was {}",
             max_tries, last_err,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bno08x_rs::SENSOR_REPORTID_ROTATION_VECTOR_GAME;
+
+    const RV: u8 = SENSOR_REPORTID_ROTATION_VECTOR;
+    const ACCEL: u8 = SENSOR_REPORTID_ACCELEROMETER;
+    const GYRO: u8 = SENSOR_REPORTID_GYROSCOPE;
+
+    #[test]
+    fn gate_opens_once_every_report_is_fresh() {
+        let gate = ReportGate::default();
+        assert!(!gate.update(RV));
+        assert!(!gate.update(ACCEL));
+        assert!(gate.update(GYRO));
+    }
+
+    #[test]
+    fn gate_does_not_reopen_on_a_repeated_report() {
+        let gate = ReportGate::default();
+        gate.update(RV);
+        gate.update(ACCEL);
+        assert!(gate.update(GYRO));
+        assert!(!gate.update(GYRO));
+        assert!(!gate.update(RV));
+        assert!(gate.update(ACCEL));
+    }
+
+    #[test]
+    fn gate_waits_for_the_slowest_report() {
+        let gate = ReportGate::default();
+        for _ in 0..4 {
+            assert!(!gate.update(RV));
+            assert!(!gate.update(GYRO));
+        }
+        assert!(gate.update(ACCEL));
+    }
+
+    #[test]
+    fn gate_ignores_other_reports() {
+        let gate = ReportGate::default();
+        gate.update(RV);
+        gate.update(ACCEL);
+        assert!(!gate.update(SENSOR_REPORTID_ROTATION_VECTOR_GAME));
+        assert!(gate.update(GYRO));
     }
 }
