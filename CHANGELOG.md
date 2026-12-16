@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Accelerometer and gyroscope reports run every 5 ms, as the rotation vector does, and a message is published only once all three have delivered a new report. Accelerometer and gyroscope values are no longer repeated across messages.
+- Dependencies updated within their existing requirements, including zenoh 1.10.2.
 
 ### Fixed
 
