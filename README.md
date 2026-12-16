@@ -18,7 +18,9 @@ and raw sensor data over Zenoh for robotics and edge AI applications.
 - Sensor fusion with quaternion and rotation vector outputs
 - Real-time processing with Tracy profiling support
 - Zenoh integration for distributed communication
-- Configurable update rates for rotation, accelerometer, and gyroscope
+- Rotation vector, accelerometer and gyroscope at 200 Hz, published only when all three are new
+- ROS 2 frame conventions: configurable `header.frame_id` and a static transform on `tf_static`
+- Covariances from the BNO08x datasheet and the sensor's own heading accuracy estimate
 
 ## Installation
 
@@ -66,13 +68,19 @@ edgefirst-imu --device /dev/spidev1.0 --interrupt IMU_INT --reset IMU_RST
 
 | Option | Environment Variable | Default | Description |
 |--------|---------------------|---------|-------------|
-| `--device` | `IMU_DEVICE` | `/dev/spidev1.0` | SPI device path |
-| `--interrupt` | `IMU_INTERRUPT` | `IMU_INT` | GPIO interrupt pin name |
-| `--reset` | `IMU_RESET` | `IMU_RST` | GPIO reset pin name |
-| `--topic` | `IMU_TOPIC` | `imu` | Zenoh topic for IMU data |
-| `--timeout` | `IMU_TIMEOUT` | `165` | Message timeout in milliseconds |
+| `--device` | - | `/dev/spidev1.0` | SPI device path |
+| `--interrupt` | - | `IMU_INT` | GPIO interrupt pin name |
+| `--reset` | - | `IMU_RST` | GPIO reset pin name |
+| `--topic` | - | `imu` | Zenoh topic for IMU data |
+| `--timeout` | `TIMEOUT` | `165` | Message timeout in milliseconds |
+| `--frame-id` | `FRAME_ID` | `imu_link` | `header.frame_id` of IMU messages; child frame of the static transform |
+| `--base-frame-id` | `BASE_FRAME_ID` | `base_link` | Parent frame of the static transform |
+| `--tf-vec` | `TF_VEC` | `0 0 0` | Translation x y z (m) from the base frame to the IMU frame |
+| `--tf-quat` | `TF_QUAT` | `0 0 0 1` | Rotation quaternion x y z w from the base frame to the IMU frame |
 | `--configure` | - | `false` | Configure FRS records and exit |
-| `--tracy` | - | `false` | Enable Tracy profiling |
+| `--tracy` | `TRACY` | `false` | Enable Tracy profiling |
+
+On the command line the transform components are separate arguments, for example `--tf-vec 0.1 0 -0.05`. In the environment they are one space-separated value, for example `TF_VEC="0.1 0 -0.05"`. See [ARCHITECTURE.md](ARCHITECTURE.md#frames-and-transforms) for the frame and covariance conventions.
 
 ## Testing
 

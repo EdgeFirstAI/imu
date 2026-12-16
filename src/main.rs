@@ -4,6 +4,7 @@
 mod args;
 mod driver;
 mod publisher;
+mod tf;
 
 use args::{scrub_empty_env, Args, KEEP};
 use bno08x_rs::{
@@ -12,20 +13,22 @@ use bno08x_rs::{
         spidev::SpiDevice,
         SpiInterface,
     },
-    BNO08x, SENSOR_REPORTID_ROTATION_VECTOR,
+    BNO08x,
 };
 use clap::Parser;
-use driver::Driver;
+use driver::{Driver, ReportGate, SAMPLE_REPORTS};
 use edgefirst_schemas::{builtin_interfaces, geometry_msgs};
 use log::{debug, error, info, trace, warn};
 use publisher::{sample_timestamp, write_sample, BufferPool, ImuSample, SampleQueue, SharedQueue};
 use std::{
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime, SystemTimeError, UNIX_EPOCH},
 };
+use tf::StaticTransform;
 
 /// Global shutdown flag for graceful termination.
 /// This is critical for coverage instrumentation - LLVM uses atexit() handlers
@@ -80,8 +83,11 @@ use tracing_subscriber::{layer::SubscriberExt as _, Layer as _, Registry};
 use tracy_client::frame_mark;
 use zenoh::{
     bytes::{Encoding, ZBytes},
+    qos::{CongestionControl, Priority},
     Session, Wait,
 };
+
+type SpiBno<'a> = BNO08x<'a, SpiInterface<SpiDevice, GpiodIn, GpiodOut>>;
 
 const SUCCESS_TIME_LIMIT: Duration = Duration::from_secs(3);
 
@@ -107,6 +113,12 @@ const MAX_CONSECUTIVE_PUBLISH_FAILURES: u32 = 10;
 /// woken as soon as a sample is pushed, so this only bounds how quickly the
 /// thread notices the stop flag.
 const IDLE_PARK_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Interval between publications of the static transform.
+const TF_STATIC_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Longest the static transform thread sleeps before checking its stop flag.
+const TF_STATIC_STOP_POLL: Duration = Duration::from_millis(100);
 
 fn main() {
     // SAFETY: single-threaded here; runs before any thread is spawned and
@@ -150,7 +162,25 @@ fn main() {
     tracing::subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
     tracing_log::LogTracer::init().unwrap();
 
+    let transform = match StaticTransform::from_args(&args) {
+        Ok(transform) => transform,
+        Err(e) => {
+            error!("Invalid IMU transform configuration: {}", e);
+            std::process::exit(2);
+        }
+    };
+
     let session = zenoh::open(args.clone()).wait().unwrap();
+
+    let tf_stop = Arc::new(AtomicBool::new(false));
+    let tf_thread = {
+        let session = session.clone();
+        let stop = tf_stop.clone();
+        std::thread::Builder::new()
+            .name("imu-tf-static".into())
+            .spawn(move || tf_static_loop(session, transform, stop))
+            .expect("spawn tf_static thread")
+    };
 
     let mut consecutive_fail_count = 0;
     while consecutive_fail_count < 3 && !SHUTDOWN.load(Ordering::SeqCst) {
@@ -170,6 +200,68 @@ fn main() {
             "{} Consecutive failures. Exiting...",
             consecutive_fail_count
         );
+    }
+
+    tf_stop.store(true, Ordering::SeqCst);
+    if let Err(e) = tf_thread.join() {
+        warn!("tf_static thread panicked: {:?}", e);
+    }
+}
+
+/// Publish `transform` on [`tf::TOPIC`] every [`TF_STATIC_INTERVAL`], stamped
+/// with the current time, until `stop` is set.
+fn tf_static_loop(session: Session, transform: StaticTransform, stop: Arc<AtomicBool>) {
+    let publisher = match session
+        .declare_publisher(tf::TOPIC)
+        .priority(Priority::Background)
+        .congestion_control(CongestionControl::Drop)
+        .wait()
+    {
+        Ok(publisher) => publisher,
+        Err(e) => {
+            error!("Could not declare publisher for {}: {}", tf::TOPIC, e);
+            return;
+        }
+    };
+    let encoding = Encoding::APPLICATION_CDR.with_schema(tf::SCHEMA);
+    let timestamp_id = session.zid().into();
+    let mut next = Instant::now();
+    let mut failing = false;
+
+    while !stop.load(Ordering::SeqCst) {
+        let now = Instant::now();
+        if now < next {
+            std::thread::sleep((next - now).min(TF_STATIC_STOP_POLL));
+            continue;
+        }
+        next = now + TF_STATIC_INTERVAL;
+
+        let Some(stamp) = stamp_now() else {
+            continue;
+        };
+        let result = transform
+            .encode(stamp)
+            .map_err(|e| e.to_string())
+            .and_then(|cdr| {
+                publisher
+                    .put(cdr)
+                    .encoding(encoding.clone())
+                    .timestamp(sample_timestamp(stamp, timestamp_id))
+                    .wait()
+                    .map_err(|e| e.to_string())
+            });
+        match result {
+            Ok(()) if failing => {
+                info!("{} publishing recovered", tf::TOPIC);
+                failing = false;
+            }
+            Ok(()) => {}
+            Err(e) if !failing => {
+                warn!("Failed to publish {}: {}", tf::TOPIC, e);
+                failing = true;
+            }
+            Err(_) => {}
+        }
     }
 }
 
@@ -192,7 +284,7 @@ fn publish_loop(args: &Args, session: Session, queue: SharedQueue, stop: Arc<Ato
     // publisher instead would require zenoh's internal builder trait.
     let encoding = Encoding::APPLICATION_CDR.with_schema("sensor_msgs/msg/Imu");
     let timestamp_id = session.zid().into();
-    let mut pool = BufferPool::new(PUBLISH_BUFFERS);
+    let mut pool = BufferPool::new(PUBLISH_BUFFERS, &args.frame_id);
     let mut consecutive_failures: u32 = 0;
     queue.set_consumer(std::thread::current());
     debug!(
@@ -338,61 +430,31 @@ fn run_imu(args: &Args, session: Session) -> Duration {
     // the wire: a slow subscriber or a stalled network must not trigger a
     // sensor reset.
     let last_sample = Arc::from(Mutex::from((Instant::now(), false)));
-    let last_sample_ = last_sample.clone();
-    let queue_ = queue.clone();
-    // The callback runs on the thread servicing the sensor interrupt, so it
-    // only copies values into the queue: no allocation, no I/O, no lock held
-    // across work.
-    let report_update_cb =
-        move |imu_driver: &BNO08x<SpiInterface<SpiDevice, GpiodIn, GpiodOut>>| {
-            let [qi, qj, qk, qr] = imu_driver.rotation_quaternion().unwrap();
-            let [lin_ax, lin_ay, lin_az] = imu_driver.accelerometer().unwrap();
-            let [ang_ax, ang_ay, ang_az] = imu_driver.gyro().unwrap();
-
-            let stamp = match timestamp() {
-                Ok(t) => t,
-                Err(TimestampError::Overflow) => {
-                    warn!("Timestamp overflow: seconds exceed i32::MAX, saturating");
-                    builtin_interfaces::Time {
-                        sec: i32::MAX,
-                        nanosec: 999_999_999,
-                    }
-                }
-                Err(e) => {
-                    warn!("Failed to get timestamp: {}", e);
+    // Callbacks run on the thread servicing the sensor interrupt, so they
+    // only copy values into the queue: no allocation, no I/O, no lock held
+    // across work. A sample is queued once the rotation vector, accelerometer
+    // and gyroscope have each delivered a new report.
+    let gate = Rc::new(ReportGate::default());
+    for report_id in SAMPLE_REPORTS {
+        let gate = gate.clone();
+        let queue = queue.clone();
+        let last_sample = last_sample.clone();
+        driver.imu_driver.add_sensor_report_callback(
+            report_id,
+            String::from("report_update_cb"),
+            move |imu_driver: &SpiBno| {
+                if !gate.update(report_id) {
                     return;
                 }
-            };
+                let Some(sample) = read_sample(imu_driver) else {
+                    return;
+                };
+                queue.push_overwrite(sample);
+                *last_sample.lock().unwrap() = (Instant::now(), true);
+            },
+        );
+    }
 
-            queue_.push_overwrite(ImuSample {
-                stamp,
-                orientation: geometry_msgs::Quaternion {
-                    x: qi as f64,
-                    y: qj as f64,
-                    z: qk as f64,
-                    w: qr as f64,
-                },
-                angular_velocity: geometry_msgs::Vector3 {
-                    x: ang_ax as f64,
-                    y: ang_ay as f64,
-                    z: ang_az as f64,
-                },
-                linear_acceleration: geometry_msgs::Vector3 {
-                    x: lin_ax as f64,
-                    y: lin_ay as f64,
-                    z: lin_az as f64,
-                },
-            });
-
-            let mut last = last_sample_.lock().unwrap();
-            *last = (Instant::now(), true);
-        };
-
-    driver.imu_driver.add_sensor_report_callback(
-        SENSOR_REPORTID_ROTATION_VECTOR,
-        String::from("report_update_cb"),
-        report_update_cb,
-    );
     let start = Instant::now();
     let elapsed = loop {
         // Check for shutdown signal
@@ -444,6 +506,59 @@ fn run_imu(args: &Args, session: Session) -> Duration {
     elapsed
 }
 
+/// The latest rotation vector, accelerometer and gyroscope values held by
+/// the driver, stamped with the current time.
+///
+/// Returns `None` if the system clock is before the Unix epoch.
+fn read_sample(imu_driver: &SpiBno) -> Option<ImuSample> {
+    let [qi, qj, qk, qr] = imu_driver.rotation_quaternion().unwrap();
+    let [lin_ax, lin_ay, lin_az] = imu_driver.accelerometer().unwrap();
+    let [ang_ax, ang_ay, ang_az] = imu_driver.gyro().unwrap();
+    let stamp = stamp_now()?;
+
+    Some(ImuSample {
+        stamp,
+        orientation: geometry_msgs::Quaternion {
+            x: qi as f64,
+            y: qj as f64,
+            z: qk as f64,
+            w: qr as f64,
+        },
+        angular_velocity: geometry_msgs::Vector3 {
+            x: ang_ax as f64,
+            y: ang_ay as f64,
+            z: ang_az as f64,
+        },
+        linear_acceleration: geometry_msgs::Vector3 {
+            x: lin_ax as f64,
+            y: lin_ay as f64,
+            z: lin_az as f64,
+        },
+        heading_accuracy: imu_driver.rotation_acc() as f64,
+    })
+}
+
+/// The current wall-clock time, saturated at the largest representable time
+/// when its seconds exceed `i32::MAX`.
+///
+/// Returns `None` if the system clock is before the Unix epoch.
+fn stamp_now() -> Option<builtin_interfaces::Time> {
+    match timestamp() {
+        Ok(t) => Some(t),
+        Err(TimestampError::Overflow) => {
+            warn!("Timestamp overflow: seconds exceed i32::MAX, saturating");
+            Some(builtin_interfaces::Time {
+                sec: i32::MAX,
+                nanosec: 999_999_999,
+            })
+        }
+        Err(e) => {
+            warn!("Failed to get timestamp: {}", e);
+            None
+        }
+    }
+}
+
 fn timestamp() -> Result<builtin_interfaces::Time, TimestampError> {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -491,10 +606,11 @@ mod tests {
                 y: 2.0,
                 z: 3.0,
             },
+            heading_accuracy: 0.5,
         });
 
         let sample = queue.pop().expect("queued sample");
-        let mut pool = BufferPool::new(PUBLISH_BUFFERS);
+        let mut pool = BufferPool::new(PUBLISH_BUFFERS, "imu_link");
         let mut buf = pool.acquire();
         write_sample(&mut buf, &sample).expect("encode sample");
 
@@ -504,6 +620,17 @@ mod tests {
         assert_eq!(decoded.orientation().w, 1.0);
         assert_eq!(decoded.angular_velocity().x, 0.1);
         assert_eq!(decoded.linear_acceleration().z, 3.0);
-        assert_eq!(decoded.orientation_covariance()[0], -1.0);
+        assert_eq!(decoded.frame_id(), "imu_link");
+        assert_eq!(decoded.orientation_covariance()[8], 0.25);
+        assert!(decoded
+            .angular_velocity_covariance()
+            .iter()
+            .step_by(4)
+            .all(|&v| v > 0.0));
+        assert!(decoded
+            .linear_acceleration_covariance()
+            .iter()
+            .step_by(4)
+            .all(|&v| v > 0.0));
     }
 }

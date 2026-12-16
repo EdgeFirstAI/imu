@@ -96,6 +96,8 @@ The integration tests in `tests/integration_test.rs` verify:
 - Subscribes to the `{hostname}/imu` Zenoh wire key
 - Collects messages for 5 seconds
 - Validates quaternion normalization (magnitude ≈ 1.0)
+- Checks `header.frame_id` is `imu_link` and every covariance has a positive diagonal with no `-1` marker
+- Receives the identity `base_link` → `imu_link` transform on `{hostname}/tf_static`
 - Verifies message rate ≥ 50 Hz
 - Gracefully stops the service
 

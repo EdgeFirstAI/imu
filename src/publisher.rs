@@ -23,9 +23,10 @@
 //! In steady state the same handful of allocations is recycled forever, and
 //! `Bytes` converts into a Zenoh payload with no copy and no allocation.
 //!
-//! Only four fields change per sample (stamp, orientation, angular velocity,
-//! linear acceleration); the frame ID and the three covariance arrays are
-//! written once when a buffer is first created.
+//! Five fields change per sample (stamp, orientation, orientation covariance,
+//! angular velocity, linear acceleration); the frame ID and the angular
+//! velocity and linear acceleration covariance arrays are written once when a
+//! buffer is first created.
 
 use bytes::{Bytes, BytesMut};
 use crossbeam_queue::ArrayQueue;
@@ -45,12 +46,44 @@ use std::{
 use tracing::debug;
 use zenoh::time::{Timestamp, TimestampId, NTP64};
 
-/// Covariance reported for every field. A leading -1 is the ROS convention
-/// for "this quantity is not estimated".
-pub const UNKNOWN_COVARIANCE: [f64; 9] = [-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+/// Standard deviation of roll and pitch, in radians.
+pub const ROLL_PITCH_STDDEV: f64 = 2.5_f64.to_radians();
 
-/// Frame ID carried by every published message.
-pub const FRAME_ID: &str = "";
+/// Smallest yaw standard deviation reported, in radians.
+pub const MIN_YAW_STDDEV: f64 = 2.0_f64.to_radians();
+
+/// Standard deviation of each angular velocity axis, in rad/s.
+pub const ANGULAR_VELOCITY_STDDEV: f64 = 3.1_f64.to_radians();
+
+/// Standard deviation of each linear acceleration axis, in m/s².
+pub const LINEAR_ACCELERATION_STDDEV: f64 = 0.3;
+
+/// Angular velocity covariance, in (rad/s)².
+pub const ANGULAR_VELOCITY_COVARIANCE: [f64; 9] = isotropic(ANGULAR_VELOCITY_STDDEV);
+
+/// Linear acceleration covariance, in (m/s²)².
+pub const LINEAR_ACCELERATION_COVARIANCE: [f64; 9] = isotropic(LINEAR_ACCELERATION_STDDEV);
+
+const fn diagonal(variances: [f64; 3]) -> [f64; 9] {
+    let [x, y, z] = variances;
+    [x, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, z]
+}
+
+const fn isotropic(stddev: f64) -> [f64; 9] {
+    let variance = stddev * stddev;
+    diagonal([variance, variance, variance])
+}
+
+/// Orientation covariance about the x, y and z axes, in rad².
+///
+/// `heading_accuracy` is the sensor's heading accuracy estimate in radians and
+/// sets the yaw standard deviation. Values below [`MIN_YAW_STDDEV`], and NaN,
+/// are raised to it.
+pub fn orientation_covariance(heading_accuracy: f64) -> [f64; 9] {
+    let roll_pitch = ROLL_PITCH_STDDEV * ROLL_PITCH_STDDEV;
+    let yaw = heading_accuracy.max(MIN_YAW_STDDEV);
+    diagonal([roll_pitch, roll_pitch, yaw * yaw])
+}
 
 /// One sensor reading, copied out of the driver by the sampling thread.
 ///
@@ -62,6 +95,8 @@ pub struct ImuSample {
     pub orientation: Quaternion,
     pub angular_velocity: Vector3,
     pub linear_acceleration: Vector3,
+    /// Heading accuracy estimate of `orientation`, in radians.
+    pub heading_accuracy: f64,
 }
 
 /// A bounded queue of samples between the sampling and publishing threads.
@@ -160,7 +195,7 @@ pub struct BufferPool {
 }
 
 impl BufferPool {
-    /// Build a pool of at most `capacity` buffers.
+    /// Build a pool of at most `capacity` buffers of messages in `frame_id`.
     ///
     /// The CDR layout is fixed, so one fully-encoded message is built here
     /// and cloned to seed each buffer; per-sample publishing only overwrites
@@ -169,9 +204,9 @@ impl BufferPool {
     /// # Panics
     ///
     /// Panics if `capacity` is zero.
-    pub fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize, frame_id: &str) -> Self {
         assert!(capacity > 0, "buffer pool capacity must be non-zero");
-        let template = Self::encode_template();
+        let template = Self::encode_template(frame_id);
         Self {
             free: Vec::with_capacity(capacity),
             capacity,
@@ -180,32 +215,33 @@ impl BufferPool {
         }
     }
 
-    /// Encode the invariant parts of the message once: frame ID and the three
-    /// covariance arrays never change between samples.
-    fn encode_template() -> Vec<u8> {
+    /// Encode the invariant parts of the message once: the frame ID and the
+    /// angular velocity and linear acceleration covariances never change
+    /// between samples.
+    fn encode_template(frame_id: &str) -> Vec<u8> {
         let mut buf = Vec::new();
         Imu::builder()
             .stamp(Time { sec: 0, nanosec: 0 })
-            .frame_id(FRAME_ID)
+            .frame_id(frame_id)
             .orientation(Quaternion {
                 x: 0.0,
                 y: 0.0,
                 z: 0.0,
                 w: 1.0,
             })
-            .orientation_covariance(UNKNOWN_COVARIANCE)
+            .orientation_covariance(orientation_covariance(MIN_YAW_STDDEV))
             .angular_velocity(Vector3 {
                 x: 0.0,
                 y: 0.0,
                 z: 0.0,
             })
-            .angular_velocity_covariance(UNKNOWN_COVARIANCE)
+            .angular_velocity_covariance(ANGULAR_VELOCITY_COVARIANCE)
             .linear_acceleration(Vector3 {
                 x: 0.0,
                 y: 0.0,
                 z: 0.0,
             })
-            .linear_acceleration_covariance(UNKNOWN_COVARIANCE)
+            .linear_acceleration_covariance(LINEAR_ACCELERATION_COVARIANCE)
             .encode_into_vec(&mut buf)
             .expect("Imu CDR layout is fixed and valid");
         buf
@@ -265,7 +301,7 @@ impl BufferPool {
 /// Patch a pre-encoded message in place with the values of `sample`.
 ///
 /// The buffer must already hold a valid encoded message (as produced by
-/// [`BufferPool::acquire`]); only the four varying fields are rewritten.
+/// [`BufferPool::acquire`]); only the five varying fields are rewritten.
 pub fn write_sample(
     buf: &mut [u8],
     sample: &ImuSample,
@@ -273,6 +309,7 @@ pub fn write_sample(
     let mut msg = Imu::from_cdr(buf)?;
     msg.set_stamp(sample.stamp)?;
     msg.set_orientation(sample.orientation)?;
+    msg.set_orientation_covariance(orientation_covariance(sample.heading_accuracy))?;
     msg.set_angular_velocity(sample.angular_velocity)?;
     msg.set_linear_acceleration(sample.linear_acceleration)?;
     Ok(())
@@ -321,8 +358,11 @@ mod tests {
                 y: 1.0,
                 z: 2.0,
             },
+            heading_accuracy: 0.25,
         }
     }
+
+    const FRAME: &str = "imu_link";
 
     #[test]
     fn queue_returns_samples_in_order() {
@@ -352,7 +392,7 @@ mod tests {
 
     #[test]
     fn pool_reuses_released_buffer() {
-        let mut pool = BufferPool::new(2);
+        let mut pool = BufferPool::new(2, FRAME);
         let first = pool.acquire();
         assert_eq!(pool.allocated(), 1);
         let published = first.freeze();
@@ -368,7 +408,7 @@ mod tests {
 
     #[test]
     fn pool_allocates_while_buffer_is_in_flight() {
-        let mut pool = BufferPool::new(2);
+        let mut pool = BufferPool::new(2, FRAME);
         let published = pool.acquire().freeze();
         let in_flight = published.clone();
         pool.release(published);
@@ -385,7 +425,7 @@ mod tests {
 
     #[test]
     fn pool_release_respects_capacity() {
-        let mut pool = BufferPool::new(1);
+        let mut pool = BufferPool::new(1, FRAME);
         let a = pool.acquire().freeze();
         let b = pool.acquire().freeze();
         pool.release(a);
@@ -395,7 +435,7 @@ mod tests {
 
     #[test]
     fn patched_buffer_decodes_to_written_values() {
-        let mut pool = BufferPool::new(1);
+        let mut pool = BufferPool::new(1, FRAME);
         let mut buf = pool.acquire();
         let s = sample(3.5);
         write_sample(&mut buf, &s).expect("patch message");
@@ -409,16 +449,66 @@ mod tests {
         assert_eq!(decoded.angular_velocity().z, 0.2);
         assert_eq!(decoded.linear_acceleration().x, 3.5);
         assert_eq!(decoded.linear_acceleration().z, 2.0);
+        assert_eq!(
+            decoded.orientation_covariance(),
+            orientation_covariance(s.heading_accuracy)
+        );
         // Invariant fields survive patching.
-        assert_eq!(decoded.frame_id(), FRAME_ID);
-        assert_eq!(decoded.orientation_covariance(), UNKNOWN_COVARIANCE);
-        assert_eq!(decoded.angular_velocity_covariance(), UNKNOWN_COVARIANCE);
-        assert_eq!(decoded.linear_acceleration_covariance(), UNKNOWN_COVARIANCE);
+        assert_eq!(decoded.frame_id(), FRAME);
+        assert_eq!(
+            decoded.angular_velocity_covariance(),
+            ANGULAR_VELOCITY_COVARIANCE
+        );
+        assert_eq!(
+            decoded.linear_acceleration_covariance(),
+            LINEAR_ACCELERATION_COVARIANCE
+        );
+    }
+
+    #[test]
+    fn template_carries_the_configured_frame_id() {
+        let mut pool = BufferPool::new(1, "sensor/imu");
+        let buf = pool.acquire();
+        let decoded = Imu::from_cdr(buf.as_ref()).expect("decode template");
+        assert_eq!(decoded.frame_id(), "sensor/imu");
+    }
+
+    fn sq(x: f64) -> f64 {
+        x * x
+    }
+
+    fn diagonal_of(c: [f64; 9]) -> [f64; 3] {
+        assert_eq!([c[1], c[2], c[3], c[5], c[6], c[7]], [0.0; 6]);
+        [c[0], c[4], c[8]]
+    }
+
+    #[test]
+    fn fixed_covariances_are_diagonal_datasheet_variances() {
+        let gyro = sq(3.1_f64.to_radians());
+        assert_eq!(diagonal_of(ANGULAR_VELOCITY_COVARIANCE), [gyro; 3]);
+        assert_eq!(diagonal_of(LINEAR_ACCELERATION_COVARIANCE), [0.09; 3]);
+    }
+
+    #[test]
+    fn orientation_covariance_uses_heading_accuracy_for_yaw() {
+        let roll_pitch = sq(2.5_f64.to_radians());
+        let [x, y, z] = diagonal_of(orientation_covariance(0.25));
+        assert_eq!([x, y], [roll_pitch; 2]);
+        assert_eq!(z, 0.25 * 0.25);
+    }
+
+    #[test]
+    fn orientation_covariance_floors_yaw_at_the_static_error() {
+        let floor = sq(2.0_f64.to_radians());
+        for accuracy in [0.0, 0.001, -1.0, f64::NAN] {
+            let [_, _, yaw] = diagonal_of(orientation_covariance(accuracy));
+            assert_eq!(yaw, floor, "heading accuracy {accuracy}");
+        }
     }
 
     #[test]
     fn reused_buffer_carries_only_the_latest_values() {
-        let mut pool = BufferPool::new(1);
+        let mut pool = BufferPool::new(1, FRAME);
         let mut buf = pool.acquire();
         write_sample(&mut buf, &sample(1.0)).expect("patch first");
         let published = buf.freeze();

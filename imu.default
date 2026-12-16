@@ -21,6 +21,29 @@
 TIMEOUT="165"
 
 # ---------------------------------------------------------------------------
+# IMU Frame and Transform (TF)
+# ---------------------------------------------------------------------------
+# Frame ID set in the header of every IMU message, and the child frame of the
+# static transform published on tf_static.
+FRAME_ID="imu_link"
+
+# Parent frame of the static transform, normally the robot base.
+BASE_FRAME_ID="base_link"
+
+# Static transform from BASE_FRAME_ID to FRAME_ID, published once a second on
+# tf_static. It describes how the IMU is mounted on the robot. The default
+# identity places imu_link on base_link. A sensor orientation written with
+# --configure is applied by the sensor itself, so it must not be repeated in
+# TF_QUAT.
+
+# Translation vector (x y z) in meters from BASE_FRAME_ID to FRAME_ID.
+TF_VEC="0 0 0"
+
+# Rotation quaternion (x y z w) from BASE_FRAME_ID to FRAME_ID. Normalized at
+# startup; a zero or non-finite quaternion stops the service.
+TF_QUAT="0 0 0 1"
+
+# ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
 # Application log level. Controls the verbosity of runtime log output.

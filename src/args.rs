@@ -52,6 +52,37 @@ pub struct Args {
     #[arg(long, default_value = "imu")]
     pub topic: String,
 
+    /// Frame ID of published IMU messages, and the child frame of the static
+    /// transform published on `tf_static`.
+    #[arg(long, env = "FRAME_ID", default_value = "imu_link")]
+    pub frame_id: String,
+
+    /// Parent frame of the static transform published on `tf_static`.
+    #[arg(long, env = "BASE_FRAME_ID", default_value = "base_link")]
+    pub base_frame_id: String,
+
+    /// Translation of the IMU frame from the base frame (x y z in meters).
+    #[arg(
+        long,
+        env = "TF_VEC",
+        default_values_t = [0.0, 0.0, 0.0],
+        value_delimiter = ' ',
+        num_args = 3,
+        allow_negative_numbers = true
+    )]
+    pub tf_vec: Vec<f64>,
+
+    /// Rotation of the IMU frame from the base frame (quaternion x y z w).
+    #[arg(
+        long,
+        env = "TF_QUAT",
+        default_values_t = [0.0, 0.0, 0.0, 1.0],
+        value_delimiter = ' ',
+        num_args = 4,
+        allow_negative_numbers = true
+    )]
+    pub tf_quat: Vec<f64>,
+
     /// Application log level
     #[arg(long, env = "RUST_LOG", default_value = "info")]
     pub rust_log: LevelFilter,
@@ -185,7 +216,15 @@ mod tests {
 
     /// Env-bound arguments with a non-empty default where we have consciously decided
     /// that an empty value is NOT meaningful (so scrubbing to the default is correct).
-    const SCRUB_REVIEWED: &[&str] = &["TIMEOUT", "RUST_LOG", "MODE"];
+    const SCRUB_REVIEWED: &[&str] = &[
+        "TIMEOUT",
+        "RUST_LOG",
+        "MODE",
+        "FRAME_ID",
+        "BASE_FRAME_ID",
+        "TF_VEC",
+        "TF_QUAT",
+    ];
 
     #[test]
     fn every_env_arg_is_either_scrubbable_or_explicitly_kept() {
@@ -284,5 +323,37 @@ mod tests {
     fn default_topic_has_no_rt_prefix() {
         let args = Args::parse_from(["edgefirst-imu"]);
         assert_eq!(args.topic, "imu");
+    }
+
+    #[test]
+    fn default_transform_is_identity_from_base_link_to_imu_link() {
+        let args = Args::parse_from(["edgefirst-imu"]);
+        assert_eq!(args.frame_id, "imu_link");
+        assert_eq!(args.base_frame_id, "base_link");
+        assert_eq!(args.tf_vec, [0.0, 0.0, 0.0]);
+        assert_eq!(args.tf_quat, [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn transform_accepts_negative_components() {
+        let args = Args::parse_from([
+            "edgefirst-imu",
+            "--tf-vec",
+            "0.1",
+            "-0.2",
+            "0.3",
+            "--tf-quat",
+            "0",
+            "0",
+            "-0.6",
+            "0.8",
+        ]);
+        assert_eq!(args.tf_vec, [0.1, -0.2, 0.3]);
+        assert_eq!(args.tf_quat, [0.0, 0.0, -0.6, 0.8]);
+    }
+
+    #[test]
+    fn transform_rejects_the_wrong_number_of_components() {
+        assert!(Args::try_parse_from(["edgefirst-imu", "--tf-quat", "0 0 1"]).is_err());
     }
 }
