@@ -156,6 +156,9 @@ fn test_imu_publishing() {
     let timestamp_mismatches_clone = timestamp_mismatches.clone();
     let field_errors = Arc::new(AtomicU64::new(0));
     let field_errors_clone = field_errors.clone();
+    let repeats = Arc::new(AtomicU64::new(0));
+    let repeats_clone = repeats.clone();
+    let previous = Mutex::new(None);
 
     let subscriber = session
         .declare_subscriber(wire_topic("imu"))
@@ -219,6 +222,13 @@ fn test_imu_publishing() {
                         }
                     }
 
+                    let readings = (imu.linear_acceleration(), imu.angular_velocity());
+                    if let Some((accel, gyro)) = previous.lock().unwrap().replace(readings) {
+                        if accel == readings.0 || gyro == readings.1 {
+                            repeats_clone.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+
                     if (mag - 1.0).abs() < 0.1 {
                         message_count_clone.fetch_add(1, Ordering::SeqCst);
                     } else {
@@ -238,7 +248,10 @@ fn test_imu_publishing() {
     let tf_subscriber = session
         .declare_subscriber(wire_topic("tf_static"))
         .callback(move |sample| {
-            if let Ok(tf) = TransformStamped::from_cdr(sample.payload().to_bytes().to_vec()) {
+            let Ok(tf) = TransformStamped::from_cdr(sample.payload().to_bytes().to_vec()) else {
+                return;
+            };
+            if tf.child_frame_id() == FRAME_ID {
                 *transform_clone.lock().unwrap() = Some((
                     tf.frame_id().to_owned(),
                     tf.child_frame_id().to_owned(),
@@ -258,6 +271,12 @@ fn test_imu_publishing() {
 
     println!("Received {} messages in {:?}", count, COLLECTION_DURATION);
     println!("Message rate: {:.1} Hz", rate);
+    let repeats = repeats.load(Ordering::SeqCst);
+    println!(
+        "Messages repeating the previous accelerometer or gyroscope values: {} ({:.1}%)",
+        repeats,
+        100.0 * repeats as f64 / count.max(1) as f64
+    );
 
     // Clean up
     drop(tf_subscriber);
@@ -281,7 +300,7 @@ fn test_imu_publishing() {
         .lock()
         .unwrap()
         .take()
-        .expect("No tf_static message received");
+        .unwrap_or_else(|| panic!("No tf_static message with child frame {FRAME_ID:?}"));
     assert_eq!(parent, BASE_FRAME_ID);
     assert_eq!(child, FRAME_ID);
     assert_eq!(
