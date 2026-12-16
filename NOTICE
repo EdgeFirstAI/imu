@@ -6,19 +6,22 @@ This product includes software developed at Au-Zone Technologies Inc.
 
 This software contains the following first-level dependencies:
 
-- bno08x-rs 2.0.1
-- clap 4.6.6 (derive, env features)
-- edgefirst-schemas 4.0.0
-- libc 0.2.189
-- log 0.4.34
-- serde_json 1.0.151
-- tracing 0.1.44
+- bno08x-rs 3.0.0
+- bytes 1.12.2
+- clap 4.6.10 (derive, env features)
+- crossbeam-queue 0.3.14
+- edgefirst-schemas 4.2.0
+- gethostname 1.1.0
+- libc 0.2.191
+- log 0.4.35
+- serde_json 1.0.157
+- tracing 0.1.45
 - tracing-journald 0.3.2
 - tracing-log 0.2.0
-- tracing-subscriber 0.3.23
+- tracing-subscriber 0.3.24
 - tracing-tracy 0.12.0 (manual-lifetime, broadcast, ondemand, fibers features)
-- tracy-client 0.19.0 (manual-lifetime, broadcast, ondemand, fibers features)
-- zenoh 1.10.0
+- tracy-client 0.19.1 (manual-lifetime, broadcast, ondemand, fibers features)
+- zenoh 1.10.2
 
 For complete dependency information and transitive dependencies,
 see the SBOM file: sbom.json

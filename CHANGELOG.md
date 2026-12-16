@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.5.0] - 2026-12-15
+
 ### Added
 
 - `FRAME_ID`, `BASE_FRAME_ID`, `TF_VEC` and `TF_QUAT` configuration keys, with matching `--frame-id`, `--base-frame-id`, `--tf-vec` and `--tf-quat` options and `imu.default` entries.
@@ -15,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Accelerometer and gyroscope reports run every 5 ms, as the rotation vector does, and a message is published only once all three have delivered a new report. Accelerometer and gyroscope values are no longer repeated across messages.
+- Dependencies updated within their existing requirements, including zenoh 1.10.2.
 
 ### Fixed
 
@@ -225,7 +228,8 @@ roughly 25 restarts per ten minutes to none.
 - Rotation vector update rate changed to 33ms
 - Default message timeout set to 165ms
 
-[Unreleased]: https://github.com/EdgeFirstAI/imu/compare/v3.4.0...HEAD
+[Unreleased]: https://github.com/EdgeFirstAI/imu/compare/v3.5.0...HEAD
+[3.5.0]: https://github.com/EdgeFirstAI/imu/compare/v3.4.0...v3.5.0
 [3.4.0]: https://github.com/EdgeFirstAI/imu/compare/v3.3.1...v3.4.0
 [3.3.1]: https://github.com/EdgeFirstAI/imu/compare/v3.3.0...v3.3.1
 [3.3.0]: https://github.com/EdgeFirstAI/imu/compare/v3.2.0...v3.3.0
